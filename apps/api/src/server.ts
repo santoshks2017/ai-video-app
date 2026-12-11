@@ -1711,7 +1711,7 @@ async function renderSegment(
       const message = (err as Error).message ?? '';
       const tooMany = /reference|image|invalid.?argument|too many|at most/i.test(message);
       // A day's cap is never a reference problem — dropping a photo would only spend another request.
-      if (tooMany && list.length > 1 && (err as OmniFlashError).code !== 'daily-limit') {
+      if (tooMany && list.length > 1 && !['daily-limit', 'omni-flash-safety'].includes((err as OmniFlashError).code)) {
         app.log.warn({ sent: list.length, message }, 'provider refused the reference set; retrying with one fewer');
         return send(list.slice(0, list.length - 1));
       }
@@ -2430,7 +2430,34 @@ app.post<{ Body: GenerateBody }>('/api/generate', async (req, reply) => {
           references,
           videoRefs,
         });
-      let { bytes, interactionId } = await ask();
+      let { bytes, interactionId } = await ask().catch((err: Error & { failedPart?: number }) => {
+        /*
+         * Say which part was refused and what went with it.
+         *
+         * Parts run side by side, so "the first one still pending" was a guess at
+         * which part failed. A refusal is about one part's words and pictures, and
+         * knowing which part — and whether a presenter photo or a showroom photo was
+         * in it — is most of the way to knowing what to change.
+         */
+        const sent = [
+          actorRef ? `presenter photo (${actorRef.filename})` : '',
+          videoRefs.length ? `reference video${videoRefs.length > 1 ? 's' : ''} (${videoRefs.map((v) => v.filename).join(', ')})` : '',
+          faceRef ? 'vehicle face close-up' : '',
+          partCars.length ? `${partCars.length} vehicle photo${partCars.length > 1 ? 's' : ''}` : '',
+          partPlace ? `showroom photo (${partPlace.filename})` : '',
+          emblemRef ? 'emblem' : '',
+          partFrames.length ? `${partFrames.length} storyboard frame${partFrames.length > 1 ? 's' : ''}` : '',
+        ].filter(Boolean);
+        const scenes = (scenePlan?.scenes ?? [])
+          .filter((sc) => sc.end > part.start && sc.start < part.end)
+          .map((sc) => sc.beat.title)
+          .filter(Boolean);
+        err.message = `Part ${part.partNum} of ${parts.length}${scenes.length ? ` (${scenes.join(', ')})` : ''}: ${err.message}${
+          sent.length ? ` — sent with it: ${sent.join(', ')}.` : ''
+        }`;
+        err.failedPart = i;
+        throw err;
+      });
       let remadeHere = false;
 
       /*
@@ -2652,7 +2679,8 @@ app.post<{ Body: GenerateBody }>('/api/generate', async (req, reply) => {
       'generation failed',
     );
     if (e.code === 'daily-limit' && resolved?.modelId) await markExhausted(resolved.modelId).catch(() => {});
-    const failedIdx = clips.findIndex((c) => c.status === 'pending');
+    const tagged = (e as { failedPart?: number }).failedPart;
+    const failedIdx = tagged !== undefined && clips[tagged] ? tagged : clips.findIndex((c) => c.status === 'pending');
     if (failedIdx >= 0) clips[failedIdx] = { ...clips[failedIdx]!, status: 'failed', error: e.message };
     // Bill what actually rendered, not what was planned. A run that dies on
     // segment 2 of 3 was quoted the full duration up front; leaving that

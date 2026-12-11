@@ -65,6 +65,47 @@ export class OmniFlashError extends Error {
   }
 }
 
+/**
+ * Everything Google said, not just its one-line message.
+ *
+ * A refusal came back as "Request blocked due to safety violations (harmful
+ * content)" and nothing else, so nobody could tell what to change. The error
+ * object also carries a status and, often, details — a reason code, the
+ * categories that tripped, field violations. Those are kept on the message a
+ * person reads, and the whole object on `detail` for the log.
+ */
+function providerError(httpStatus: number, err: Record<string, unknown>, message: string): OmniFlashError {
+  const raw = JSON.stringify(err);
+  const facts: string[] = [];
+  const seen = new Set<string>();
+  const add = (label: string, v: unknown): void => {
+    if (v === undefined || v === null || v === '') return;
+    const s = `${label}: ${typeof v === 'string' ? v : JSON.stringify(v)}`;
+    if (!seen.has(s) && !s.includes(message)) {
+      seen.add(s);
+      facts.push(s);
+    }
+  };
+  add('status', err.status);
+  for (const d of Array.isArray(err.details) ? (err.details as Record<string, unknown>[]) : []) {
+    add('reason', d.reason);
+    if (d.metadata && typeof d.metadata === 'object') for (const [k, v] of Object.entries(d.metadata)) add(k, v);
+    for (const key of ['fieldViolations', 'violations', 'categories', 'safetyRatings', 'blockReason', 'description']) add(key, d[key]);
+  }
+  // Anything else on the error object this code does not know about yet.
+  for (const [k, v] of Object.entries(err)) if (!['code', 'message', 'status', 'details'].includes(k)) add(k, v);
+
+  const safety = /safety|harmful|blocked|prohibited|responsible ai|\brai\b|policy/i.test(`${message} ${raw}`);
+  const lead = safety ? `Google's safety filter refused this request — ${message}` : message;
+  const more = facts.length ? ` [${facts.join('; ')}]` : safety ? ' [Google gave no category or reason beyond this message.]' : '';
+  return new OmniFlashError(
+    safety ? 'omni-flash-safety' : String(err.status ?? 'omni-flash-error'),
+    `${lead}${more} (HTTP ${httpStatus})`,
+    httpStatus === 429 ? 429 : safety ? 422 : 502,
+    raw,
+  );
+}
+
 function headers(apiKey: string): Record<string, string> {
   return { 'content-type': 'application/json', 'x-goog-api-key': apiKey };
 }
@@ -200,13 +241,17 @@ export async function generateClip(input: GenerateClipInput, apiKey: string): Pr
       await new Promise((r) => setTimeout(r, (attempt + 1) * 15000));
       continue;
     }
-    throw new OmniFlashError(String(err.status ?? 'omni-flash-error'), message, res.status === 429 ? 429 : 502);
+    throw providerError(res.status, err, message);
   }
   if (!ok) throw new OmniFlashError('omni-flash-error', 'Interactions API kept failing after retries.');
 
   const status = String(json.status ?? '');
   if (status && status !== 'completed' && status !== 'succeeded') {
-    throw new OmniFlashError('omni-flash-incomplete', `Interaction status: ${status}`);
+    // A refusal can arrive as a finished request whose interaction failed: say
+    // what the interaction itself says, not just its status word.
+    const inner = (json.error ?? {}) as Record<string, unknown>;
+    if (inner.message) throw providerError(200, inner, String(inner.message));
+    throw new OmniFlashError('omni-flash-incomplete', `Interaction status: ${status}`, 502, JSON.stringify(json).slice(0, 4000));
   }
 
   const video = findVideo(json);
